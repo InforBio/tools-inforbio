@@ -1,5 +1,5 @@
-<tool id="idr_encode" name="ChIP-seq reproducibility" version="0.3.0" profile="23.0">
-    <description>with true, pooled and self pseudoreplicate IDR</description>
+<tool id="idr_encode" name="IDR-ENCODE" version="0.4.0" profile="23.0">
+    <description>Assess peak reproducibility following ENCODE guidelines</description>
     <requirements>
         <requirement type="package" version="3.10">python</requirement>
         <requirement type="package" version="2.2.7.1">macs2</requirement>
@@ -11,6 +11,13 @@
 macs2 --version && idr --version && samtools --version
     ]]></version_command>
     <command detect_errors="exit_code"><![CDATA[
+#if $peak_selection.mode == 'enabled'
+python '$__tool_directory__/idr_peak_selector.py'
+    --validate-thresholds
+    --global-threshold '${"%.12f" % float($idr_options.threshold)}'
+    --single-replicate-threshold '${"%.12f" % float($peak_selection.single_replicate_threshold)}'
+    &&
+#end if
 bash '$__tool_directory__/run_idr_pipeline.sh'
     --sample idr
     --output-dir output
@@ -41,6 +48,14 @@ bash '$__tool_directory__/run_idr_pipeline.sh'
     --narrowpeak '$peak_input.peak_2'
 #end if
     > '$pipeline_log' 2>&1
+#if $peak_selection.mode == 'enabled'
+    && python '$__tool_directory__/idr_peak_selector.py'
+        --output-dir output
+        --max-qc-ratio '$peak_selection.max_qc_ratio'
+        --single-replicate-threshold '${"%.12f" % float($peak_selection.single_replicate_threshold)}'
+        --peaks '$final_peaks'
+        --report '$peak_selection_report'
+#end if
     ]]></command>
     <inputs>
         <param name="treatment_1" type="data" format="bam" label="ChIP BAM — biological replicate 1" />
@@ -98,6 +113,22 @@ bash '$__tool_directory__/run_idr_pipeline.sh'
             <param name="seed" type="integer" value="0" min="0" max="2147483645" label="Pseudoreplicate assignment seed" help="The scripts derive additional seeds for controls and the second biological replicate." />
             <param name="write_pr_bam" type="boolean" checked="false" truevalue="true" falsevalue="false" label="Keep sorted and indexed pseudoreplicate BAM files" help="Return 12 coordinate-sorted BAMs: treatment and control halves for the pooled comparison and for each biological replicate. Indexes are created after IDR. Sorting adds runtime and temporary disk usage." />
         </section>
+        <conditional name="peak_selection">
+            <param name="mode" type="select" label="Select final peaks automatically">
+                <option value="disabled" selected="true">No</option>
+                <option value="enabled">Yes</option>
+            </param>
+            <when value="disabled" />
+            <when value="enabled">
+                <param name="max_qc_ratio" type="float" value="4.0" min="1.0"
+                    label="Maximum QC ratio"
+                    help="Both the rescue ratio and the self-consistency ratio must be strictly below this value." />
+                <param name="single_replicate_threshold" type="float"
+                    value="0.01" min="0.000000000001" max="1.0"
+                    label="Global IDR threshold for single-replicate peaks"
+                    help="Must be less than or equal to the global IDR threshold above." />
+            </when>
+        </conditional>
     </inputs>
     <outputs>
         <data name="summary" format="tabular" from_work_dir="output/idr_summary.tsv" label="${tool.name} on ${on_string}: IDR summary and ratios" />
@@ -116,12 +147,18 @@ bash '$__tool_directory__/run_idr_pipeline.sh'
         <data name="sp1_log" format="txt" from_work_dir="output/self_consistency/rep1/idr/idr_rep1_sp_idr.log" label="${tool.name} on ${on_string}: replicate 1 self IDR log" />
         <data name="sp2_log" format="txt" from_work_dir="output/self_consistency/rep2/idr/idr_rep2_sp_idr.log" label="${tool.name} on ${on_string}: replicate 2 self IDR log" />
         <data name="pipeline_log" format="txt" label="${tool.name} on ${on_string}: complete pipeline log" />
+        <data name="final_peaks" format="bed" label="${tool.name} on ${on_string}: selected final peaks">
+            <filter>peak_selection['mode'] == 'enabled'</filter>
+        </data>
+        <data name="peak_selection_report" format="tabular" label="${tool.name} on ${on_string}: peak selection report">
+            <filter>peak_selection['mode'] == 'enabled'</filter>
+        </data>
         <collection name="macs_peaks" type="list" label="${tool.name} on ${on_string}: generated MACS2 narrowPeak files">
             <discover_datasets pattern="(?P&lt;designation&gt;.*)_peaks\.narrowPeak" directory="output" recurse="true" ext="bed" visible="false" />
         </collection>
         <collection name="pseudo_replicate_bam" type="list" label="${tool.name} on ${on_string}: sorted pseudoreplicate BAM files">
             <filter>idr_options['write_pr_bam']</filter>
-            <discover_datasets pattern="(?P&lt;designation&gt;.+)\.bam" directory="output/pseudo_replicate_bam" ext="bam" visible="false" />
+            <discover_datasets pattern="(?P&lt;designation&gt;.+)\.bam$" directory="output/pseudo_replicate_bam" ext="bam" visible="false" />
         </collection>
     </outputs>
     <tests>
@@ -475,19 +512,145 @@ bash '$__tool_directory__/run_idr_pipeline.sh'
             </output_collection>
             <output_collection name="pseudo_replicate_bam" type="list" count="12">
                 <!-- Match the filename order used by dataset discovery. -->
-                <element name="idr.control.pooled.00" ftype="bam" />
-                <element name="idr.control.pooled.01" ftype="bam" />
-                <element name="idr.treatment.pooled.00" ftype="bam" />
-                <element name="idr.treatment.pooled.01" ftype="bam" />
-                <element name="idr_rep1.control.00" ftype="bam" />
-                <element name="idr_rep1.control.01" ftype="bam" />
-                <element name="idr_rep1.treatment.00" ftype="bam" />
-                <element name="idr_rep1.treatment.01" ftype="bam" />
-                <element name="idr_rep2.control.00" ftype="bam" />
-                <element name="idr_rep2.control.01" ftype="bam" />
-                <element name="idr_rep2.treatment.00" ftype="bam" />
-                <element name="idr_rep2.treatment.01" ftype="bam" />
+                <element name="idr.control.pooled.00" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr.control.pooled.01" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr.treatment.pooled.00" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr.treatment.pooled.01" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr_rep1.control.00" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr_rep1.control.01" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr_rep1.treatment.00" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr_rep1.treatment.01" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr_rep2.control.00" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr_rep2.control.01" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr_rep2.treatment.00" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
+                <element name="idr_rep2.treatment.01" ftype="bam">
+                    <metadata name="sort_order" value="coordinate" />
+                </element>
             </output_collection>
+        </test>
+
+        <!-- Select peaks from the two biological replicates -->
+        <test expect_num_outputs="19">
+            <param name="treatment_1" value="inputs/testInput_treatment_rep1.bam" ftype="bam" />
+            <param name="treatment_2" value="inputs/testInput_treatment_rep2.bam" ftype="bam" />
+            <param name="control_1" value="inputs/testInput_control_rep1.bam" ftype="bam" />
+            <param name="control_2" value="inputs/testInput_control_rep2.bam" ftype="bam" />
+            <conditional name="peak_selection">
+                <param name="mode" value="enabled" />
+                <param name="max_qc_ratio" value="4.0" />
+                <param name="single_replicate_threshold" value="0.01" />
+            </conditional>
+            <output name="final_peaks" ftype="bed" file="final_peaks/testoutput_true_replicates_0.05.bed" compare="diff" lines_diff="0">
+                <assert_contents>
+                    <has_n_lines n="63" />
+                    <has_n_columns n="10" />
+                </assert_contents>
+            </output>
+            <output name="peak_selection_report" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="2" />
+                    <has_text text="idr&#009;pass&#009;true_replicates&#009;NA&#009;" />
+                    <has_text text="&#009;0.05&#009;63&#009;peaks_selected" />
+                </assert_contents>
+            </output>
+        </test>
+
+        <!-- Choose the replicate by its retained fraction -->
+        <test expect_num_outputs="20">
+            <param name="treatment_1" value="inputs/testInput_treatment_rep1.bam" ftype="bam" />
+            <param name="treatment_2" value="inputs/testInput_treatment_rep2.bam" ftype="bam" />
+            <param name="control_1" value="inputs/testInput_control_rep1.bam" ftype="bam" />
+            <param name="control_2" value="inputs/testInput_control_rep2.bam" ftype="bam" />
+            <conditional name="peak_input">
+                <param name="mode" value="existing" />
+                <param name="peak_1" value="inputs/testInput_rep1.narrowPeak" ftype="bed" />
+                <param name="peak_2" value="inputs/testInput_rep2.narrowPeak" ftype="bed" />
+            </conditional>
+            <section name="idr_options">
+                <param name="write_pr_bam" value="true" />
+            </section>
+            <conditional name="peak_selection">
+                <param name="mode" value="enabled" />
+                <param name="max_qc_ratio" value="1.2" />
+                <param name="single_replicate_threshold" value="0.01" />
+            </conditional>
+            <output name="final_peaks" ftype="bed" file="final_peaks/testoutput_0.01.bed" compare="diff" lines_diff="0">
+                <assert_contents>
+                    <has_n_lines n="66" />
+                    <has_n_columns n="10" />
+                </assert_contents>
+            </output>
+            <output name="peak_selection_report" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="2" />
+                    <has_text text="idr&#009;fail&#009;self_consistency&#009;rep2&#009;" />
+                    <has_text text="&#009;0.01&#009;66&#009;peaks_selected" />
+                </assert_contents>
+            </output>
+        </test>
+
+        <!-- Filter the selected self comparison at a stricter threshold -->
+        <test expect_num_outputs="19">
+            <param name="treatment_1" value="inputs/testInput_treatment_rep1.bam" ftype="bam" />
+            <param name="treatment_2" value="inputs/testInput_treatment_rep2.bam" ftype="bam" />
+            <param name="control_1" value="inputs/testInput_control_rep1.bam" ftype="bam" />
+            <param name="control_2" value="inputs/testInput_control_rep2.bam" ftype="bam" />
+            <conditional name="peak_selection">
+                <param name="mode" value="enabled" />
+                <param name="max_qc_ratio" value="1.2" />
+                <param name="single_replicate_threshold" value="0.00025" />
+            </conditional>
+            <output name="final_peaks" ftype="bed" file="final_peaks/testoutput_0.00025.bed" compare="diff" lines_diff="0">
+                <assert_contents>
+                    <has_n_lines n="42" />
+                    <has_n_columns n="10" />
+                </assert_contents>
+            </output>
+            <output name="peak_selection_report" ftype="tabular">
+                <assert_contents>
+                    <has_n_lines n="2" />
+                    <has_text text="idr&#009;fail&#009;self_consistency&#009;rep2&#009;" />
+                    <has_text text="&#009;0.00025&#009;42&#009;peaks_selected" />
+                </assert_contents>
+            </output>
+        </test>
+
+        <!-- Reject a single-replicate cutoff above the initial IDR cutoff -->
+        <test expect_failure="true" expect_exit_code="1">
+            <param name="treatment_1" value="inputs/testInput_treatment_rep1.bam" ftype="bam" />
+            <param name="treatment_2" value="inputs/testInput_treatment_rep2.bam" ftype="bam" />
+            <param name="control_1" value="inputs/testInput_control_rep1.bam" ftype="bam" />
+            <param name="control_2" value="inputs/testInput_control_rep2.bam" ftype="bam" />
+            <conditional name="peak_selection">
+                <param name="mode" value="enabled" />
+                <param name="max_qc_ratio" value="4.0" />
+                <param name="single_replicate_threshold" value="0.06" />
+            </conditional>
+            <assert_stderr>
+                <has_text text="single-replicate IDR threshold" />
+            </assert_stderr>
         </test>
     </tests>
     <help><![CDATA[
